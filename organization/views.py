@@ -8,12 +8,13 @@ container of the SaaS layout: a tenant owns many, a cluster belongs to one.
 from __future__ import annotations
 
 from django.db import transaction
-from django.db.models import Count, ProtectedError
+from django.db.models import Count, ProtectedError, Q
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.audit import record
 from accounts.i18n import translations_by_language
+from config.pagination import slice_page
 from accounts.scoping import (
     can_touch_office,
     ensure_subcity_admin_role,
@@ -24,7 +25,7 @@ from accounts.scoping import (
     user_subcity_id,
 )
 
-from .models import Cluster, Office, SubCity
+from .models import Cluster, Office, SubCity, Woreda
 
 
 def subcity_payload(subcity: SubCity, copy: dict | None = None) -> dict:
@@ -495,6 +496,43 @@ class OfficeListView(APIView):
             name=name,
             name_am=_clean_name(request.data.get("name_am")),
         )
+
+        # Auto-map existing distinct Woredas (or fixed Woreda 01..14 if none exist yet) to the new Office
+        woreda_qs = Woreda.objects.filter(tenant_id=request.user.tenant_id, is_active=True)
+        if cluster.subcity_id:
+            woreda_qs = woreda_qs.filter(office__cluster__subcity_id=cluster.subcity_id)
+        seen_names: set[str] = set()
+        auto_woredas: list[Woreda] = []
+        for template in woreda_qs.order_by("id"):
+            key = (template.name or "").strip().lower()
+            if not key or key in seen_names:
+                continue
+            seen_names.add(key)
+            auto_woredas.append(
+                Woreda(
+                    tenant_id=request.user.tenant_id,
+                    office=office,
+                    name=template.name,
+                    name_am=template.name_am,
+                    code=template.code,
+                    is_active=True,
+                )
+            )
+        if not auto_woredas:
+            auto_woredas = [
+                Woreda(
+                    tenant_id=request.user.tenant_id,
+                    office=office,
+                    name=f"Woreda {i:02d}",
+                    name_am=f"ወረዳ {i:02d}",
+                    code=f"W{i:02d}",
+                    is_active=True,
+                )
+                for i in range(1, 15)
+            ]
+        if auto_woredas:
+            Woreda.objects.bulk_create(auto_woredas)
+
         record(
             user=request.user,
             resource="ORG_STRUCTURE",
@@ -502,7 +540,12 @@ class OfficeListView(APIView):
             entity_id=office.id,
             request=request,
             kind="office",
-            after={"name": office.name, "code": office.code, "cluster": cluster.name},
+            after={
+                "name": office.name,
+                "code": office.code,
+                "cluster": cluster.name,
+                "auto_mapped_woredas": len(auto_woredas),
+            },
         )
         return Response(office_payload(office), status=201)
 
@@ -614,3 +657,397 @@ class OfficeDetailView(APIView):
             before={"name": name, "goals": goals},
         )
         return Response({"deleted": office_id})
+
+
+def woreda_payload(woreda: Woreda) -> dict:
+    return {
+        "id": woreda.id,
+        "name": woreda.name,
+        "name_am": woreda.name_am,
+        "code": woreda.code,
+        "office_id": woreda.office_id,
+        "office": woreda.office.name,
+        "office_am": woreda.office.name_am,
+        "cluster_id": woreda.office.cluster_id,
+        "cluster": woreda.office.cluster.name,
+        "is_active": woreda.is_active,
+        "action_count": getattr(woreda, "action_count", woreda.actions.count()),
+        "created_at": woreda.created_at.isoformat() if woreda.created_at else None,
+        "updated_at": woreda.updated_at.isoformat() if woreda.updated_at else None,
+    }
+
+
+class WoredaListView(APIView):
+    """List (with search, office filter & pagination) or create Woredas under an Office."""
+
+    def get(self, request):
+        if not (has_capability(request.user, "WOREDA", "VIEW") or has_capability(request.user, "ORG_STRUCTURE", "VIEW")):
+            return _deny("You cannot view Woredas.")
+        allowed_offices = scope_offices(request.user)
+        queryset = (
+            Woreda.objects.filter(tenant_id=request.user.tenant_id, office__in=allowed_offices)
+            .select_related("office", "office__cluster")
+            .annotate(action_count=Count("actions"))
+        )
+        office_id = (request.query_params.get("office") or "").strip()
+        if office_id.isdigit():
+            queryset = queryset.filter(office_id=int(office_id))
+        cluster_id = (request.query_params.get("cluster") or "").strip()
+        if cluster_id.isdigit():
+            queryset = queryset.filter(office__cluster_id=int(cluster_id))
+        search = (request.query_params.get("search") or "").strip()
+        if search:
+            queryset = queryset.filter(
+                Q(name__icontains=search)
+                | Q(name_am__icontains=search)
+                | Q(code__icontains=search)
+                | Q(office__name__icontains=search)
+            )
+        queryset = queryset.order_by("office__name", "name")
+        rows, total, limit, offset = slice_page(request, queryset, default_limit=20)
+        return Response(
+            {
+                "count": total,
+                "limit": limit,
+                "offset": offset,
+                "results": [woreda_payload(w) for w in rows],
+            }
+        )
+
+    def post(self, request):
+        if not (has_capability(request.user, "WOREDA", "CREATE") or has_capability(request.user, "ORG_STRUCTURE", "CREATE")):
+            return _deny("You cannot create Woredas.")
+        name = str(request.data.get("name") or "").strip()[:120]
+        name_am = str(request.data.get("name_am") or "").strip()[:120]
+        code = str(request.data.get("code") or "").strip().upper()[:32]
+        office_id = request.data.get("office_id")
+        if not name:
+            return Response({"detail": "A Woreda needs a name.", "field": "name"}, status=400)
+        allowed_offices = scope_offices(request.user).select_related("cluster")
+        if office_id:
+            office = allowed_offices.filter(pk=int(office_id)).first()
+            if office is None:
+                return Response({"detail": "Office not found or outside your scope.", "field": "office_id"}, status=404)
+        else:
+            office = allowed_offices.order_by("id").first()
+            if office is None:
+                return Response({"detail": "Create an Office before adding Woredas.", "field": "office_id"}, status=400)
+
+        if Woreda.objects.filter(office=office, name__iexact=name).exists():
+            return Response(
+                {"detail": f"Woreda '{name}' already exists under {office.name}.", "field": "name"},
+                status=400,
+            )
+        is_active = bool(request.data.get("is_active", True))
+        propagate_all = (
+            bool(request.data.get("propagate_all"))
+            if "propagate_all" in request.data
+            else (not bool(office_id))
+        )
+        woreda = Woreda.objects.create(
+            tenant_id=request.user.tenant_id,
+            office=office,
+            name=name,
+            name_am=name_am,
+            code=code,
+            is_active=is_active,
+        )
+        propagated_count = 0
+        if propagate_all:
+            sibling_offices = allowed_offices.exclude(pk=office.pk)
+            if office.cluster.subcity_id:
+                sibling_offices = sibling_offices.filter(cluster__subcity_id=office.cluster.subcity_id)
+            existing_office_ids = set(
+                Woreda.objects.filter(tenant_id=request.user.tenant_id, name__iexact=name).values_list("office_id", flat=True)
+            )
+            extra_woredas = [
+                Woreda(
+                    tenant_id=request.user.tenant_id,
+                    office=sib,
+                    name=name,
+                    name_am=name_am,
+                    code=code,
+                    is_active=is_active,
+                )
+                for sib in sibling_offices
+                if sib.id not in existing_office_ids
+            ]
+            if extra_woredas:
+                Woreda.objects.bulk_create(extra_woredas)
+                propagated_count = len(extra_woredas)
+
+        record(
+            user=request.user,
+            resource="WOREDA",
+            action="CREATE",
+            entity_id=woreda.id,
+            request=request,
+            kind="woreda",
+            after={**woreda_payload(woreda), "propagated_offices": propagated_count},
+        )
+        return Response(woreda_payload(woreda), status=201)
+
+
+class WoredaDetailView(APIView):
+    """Retrieve, update or delete a single Woreda."""
+
+    def _get(self, request, woreda_id: int) -> Woreda | None:
+        return (
+            Woreda.objects.filter(
+                pk=woreda_id,
+                tenant_id=request.user.tenant_id,
+                office__in=scope_offices(request.user),
+            )
+            .select_related("office", "office__cluster")
+            .annotate(action_count=Count("actions"))
+            .first()
+        )
+
+    def get(self, request, woreda_id: int):
+        if not (has_capability(request.user, "WOREDA", "VIEW") or has_capability(request.user, "ORG_STRUCTURE", "VIEW")):
+            return _deny("You cannot view Woredas.")
+        woreda = self._get(request, woreda_id)
+        if woreda is None:
+            return Response({"detail": "Woreda not found."}, status=404)
+        return Response(woreda_payload(woreda))
+
+    def patch(self, request, woreda_id: int):
+        if not (has_capability(request.user, "WOREDA", "UPDATE") or has_capability(request.user, "ORG_STRUCTURE", "UPDATE")):
+            return _deny("You cannot update Woredas.")
+        woreda = self._get(request, woreda_id)
+        if woreda is None:
+            return Response({"detail": "Woreda not found."}, status=404)
+        before = woreda_payload(woreda)
+        old_name = woreda.name
+        old_code = woreda.code
+        new_office = woreda.office
+        if "office_id" in request.data and request.data.get("office_id"):
+            candidate = scope_offices(request.user).filter(pk=int(request.data["office_id"])).select_related("cluster").first()
+            if candidate is None:
+                return Response({"detail": "Office not found or outside your scope.", "field": "office_id"}, status=404)
+            new_office = candidate
+        new_name = str(request.data.get("name", woreda.name) or "").strip()[:120]
+        if not new_name:
+            return Response({"detail": "A Woreda needs a name.", "field": "name"}, status=400)
+        if Woreda.objects.filter(office=new_office, name__iexact=new_name).exclude(pk=woreda.pk).exists():
+            return Response(
+                {"detail": f"Woreda '{new_name}' already exists under {new_office.name}.", "field": "name"},
+                status=400,
+            )
+        woreda.office = new_office
+        woreda.name = new_name
+        if "name_am" in request.data:
+            woreda.name_am = str(request.data.get("name_am") or "").strip()[:120]
+        if "code" in request.data:
+            woreda.code = str(request.data.get("code") or "").strip().upper()[:32]
+        if "is_active" in request.data:
+            woreda.is_active = bool(request.data.get("is_active"))
+        woreda.save()
+
+        propagate_all = request.data.get("propagate_all", True)
+        if propagate_all:
+            sibling_qs = Woreda.objects.filter(
+                tenant_id=request.user.tenant_id,
+                office__in=scope_offices(request.user),
+            ).exclude(pk=woreda.pk)
+            if new_office.cluster.subcity_id:
+                sibling_qs = sibling_qs.filter(office__cluster__subcity_id=new_office.cluster.subcity_id)
+            match_q = Q(name__iexact=old_name)
+            if old_code:
+                match_q |= Q(code__iexact=old_code)
+            for sib in sibling_qs.filter(match_q):
+                if (
+                    new_name.lower() != sib.name.lower()
+                    and Woreda.objects.filter(office=sib.office, name__iexact=new_name).exclude(pk=sib.pk).exists()
+                ):
+                    continue
+                sib.name = new_name
+                if "name_am" in request.data:
+                    sib.name_am = woreda.name_am
+                if "code" in request.data:
+                    sib.code = woreda.code
+                if "is_active" in request.data:
+                    sib.is_active = woreda.is_active
+                sib.save()
+
+        record(
+            user=request.user,
+            resource="WOREDA",
+            action="UPDATE",
+            entity_id=woreda.id,
+            request=request,
+            kind="woreda",
+            before=before,
+            after=woreda_payload(woreda),
+        )
+        return Response(woreda_payload(woreda))
+
+    def delete(self, request, woreda_id: int):
+        if not (has_capability(request.user, "WOREDA", "DELETE") or has_capability(request.user, "ORG_STRUCTURE", "DELETE")):
+            return _deny("You cannot delete Woredas.")
+        woreda = self._get(request, woreda_id)
+        if woreda is None:
+            return Response({"detail": "Woreda not found."}, status=404)
+        linked = woreda.actions.count()
+        if linked > 0:
+            return Response(
+                {"detail": f"{woreda.name} has {linked} linked plan/execution action(s) and cannot be deleted."},
+                status=400,
+            )
+        before = woreda_payload(woreda)
+        woreda.delete()
+        record(
+            user=request.user,
+            resource="WOREDA",
+            action="DELETE",
+            entity_id=woreda_id,
+            request=request,
+            kind="woreda",
+            before=before,
+        )
+        return Response({"deleted": woreda_id})
+
+
+class WoredaBatchCreateView(APIView):
+    """Create multiple Woredas under a single Office atomically."""
+
+    def post(self, request):
+        if not (has_capability(request.user, "WOREDA", "CREATE") or has_capability(request.user, "ORG_STRUCTURE", "CREATE")):
+            return _deny("You cannot create Woredas.")
+        office_id = request.data.get("office_id")
+        if not office_id:
+            return Response({"detail": "Select an office for these Woredas.", "field": "office_id"}, status=400)
+        office = scope_offices(request.user).filter(pk=int(office_id)).select_related("cluster").first()
+        if office is None:
+            return Response({"detail": "Office not found or outside your scope.", "field": "office_id"}, status=404)
+
+        raw_items = request.data.get("items")
+        if not raw_items and request.data.get("names"):
+            raw_items = [{"name": n} for n in (request.data.get("names") or [])]
+        if not isinstance(raw_items, list) or not raw_items:
+            return Response({"detail": "Provide at least one Woreda to create.", "field": "items"}, status=400)
+
+        existing_names = {
+            n.strip().lower()
+            for n in Woreda.objects.filter(office=office).values_list("name", flat=True)
+        }
+        seen_batch: set[str] = set()
+        to_create: list[Woreda] = []
+        for idx, raw in enumerate(raw_items, start=1):
+            if isinstance(raw, str):
+                name, name_am, code = raw.strip()[:120], "", ""
+            elif isinstance(raw, dict):
+                name = str(raw.get("name") or "").strip()[:120]
+                name_am = str(raw.get("name_am") or "").strip()[:120]
+                code = str(raw.get("code") or "").strip().upper()[:32]
+            else:
+                continue
+            if not name:
+                return Response({"detail": f"Row {idx}: Woreda name is required."}, status=400)
+            key = name.lower()
+            if key in existing_names:
+                return Response(
+                    {"detail": f"Woreda '{name}' already exists under {office.name}.", "field": "items"},
+                    status=400,
+                )
+            if key in seen_batch:
+                return Response(
+                    {"detail": f"Duplicate Woreda '{name}' in batch.", "field": "items"},
+                    status=400,
+                )
+            seen_batch.add(key)
+            to_create.append(
+                Woreda(
+                    tenant_id=request.user.tenant_id,
+                    office=office,
+                    name=name,
+                    name_am=name_am,
+                    code=code,
+                    is_active=True,
+                )
+            )
+
+        if not to_create:
+            return Response({"detail": "No valid Woredas provided.", "field": "items"}, status=400)
+
+        with transaction.atomic():
+            created = Woreda.objects.bulk_create(to_create)
+        record(
+            user=request.user,
+            resource="WOREDA",
+            action="CREATE",
+            entity_id=f"batch:{office.id}",
+            request=request,
+            kind="woreda_batch",
+            after={"office": office.name, "count": len(created), "names": [w.name for w in created]},
+        )
+        return Response({"created": len(created), "results": [woreda_payload(w) for w in created]}, status=201)
+
+
+class WoredaMappingSyncView(APIView):
+    """Map or unmap fixed/selected Woredas (e.g. W01..W14) to an Office."""
+
+    def post(self, request):
+        if not (has_capability(request.user, "WOREDA", "UPDATE") or has_capability(request.user, "ORG_STRUCTURE", "UPDATE")):
+            return _deny("You cannot update Woreda mappings.")
+        office_id = request.data.get("office_id")
+        if not office_id:
+            return Response({"detail": "Select an office.", "field": "office_id"}, status=400)
+        office = scope_offices(request.user).filter(pk=int(office_id)).select_related("cluster").first()
+        if office is None:
+            return Response({"detail": "Office not found or outside your scope.", "field": "office_id"}, status=404)
+
+        raw_codes = request.data.get("codes")
+        if not isinstance(raw_codes, list):
+            return Response({"detail": "Provide a list of Woreda codes.", "field": "codes"}, status=400)
+
+        wanted_codes = {str(c).strip().upper()[:32] for c in raw_codes if str(c).strip()}
+        with transaction.atomic():
+            existing = list(Woreda.objects.filter(office=office, tenant_id=request.user.tenant_id))
+            by_code = {(w.code or "").strip().upper(): w for w in existing if w.code}
+            by_name = {(w.name or "").strip().lower(): w for w in existing}
+
+            for w in existing:
+                w_code = (w.code or "").strip().upper()
+                should_be_active = w_code in wanted_codes
+                if w.is_active != should_be_active:
+                    w.is_active = should_be_active
+                    w.save(update_fields=["is_active"])
+
+            for code_str in sorted(wanted_codes):
+                tmpl = (
+                    Woreda.objects.filter(tenant_id=request.user.tenant_id, code__iexact=code_str)
+                    .order_by("id")
+                    .first()
+                )
+                num_part = "".join(ch for ch in code_str if ch.isdigit())
+                idx_num = int(num_part) if num_part else None
+                w_name = tmpl.name if tmpl else (f"Woreda {idx_num:02d}" if idx_num is not None else code_str)
+                w_am = tmpl.name_am if tmpl else (f"ወረዳ {idx_num:02d}" if idx_num is not None else code_str)
+                existing_obj = by_code.get(code_str) or by_name.get(w_name.lower())
+                if existing_obj is None:
+                    Woreda.objects.create(
+                        tenant_id=request.user.tenant_id,
+                        office=office,
+                        name=w_name,
+                        name_am=w_am,
+                        code=code_str,
+                        is_active=True,
+                    )
+                elif not existing_obj.is_active:
+                    existing_obj.is_active = True
+                    existing_obj.save(update_fields=["is_active"])
+
+        active_woredas = list(
+            Woreda.objects.filter(office=office, tenant_id=request.user.tenant_id, is_active=True)
+            .select_related("office__cluster")
+            .order_by("name")
+        )
+        return Response(
+            {
+                "office_id": office.id,
+                "count": len(active_woredas),
+                "results": [woreda_payload(w) for w in active_woredas],
+            },
+            status=200,
+        )

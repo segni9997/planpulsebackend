@@ -24,12 +24,14 @@ from .views import (
     ApprovalListView,
     GoalDetailView,
     GoalListView,
+    QuarterMigrateView,
     SubmitOptionsView,
     UnitDetailView,
     UnitListView,
     WeekDetailView,
     WeekListView,
     WeekSubmitView,
+    WoredaEntryBulkView,
 )
 
 urlpatterns = [
@@ -41,6 +43,7 @@ urlpatterns = [
     path("units/", UnitListView.as_view(), name="unit-list"),
     path("units/<int:unit_id>/", UnitDetailView.as_view(), name="unit-detail"),
     path("actuals/bulk/", ActualBulkView.as_view(), name="actual-bulk"),
+    path("woredas/entries/bulk/", WoredaEntryBulkView.as_view(), name="woreda-entry-bulk"),
     path("weeks/", WeekListView.as_view(), name="week-list"),
     path("weeks/<int:week_id>/", WeekDetailView.as_view(), name="week-detail"),
     path("weeks/<int:week_id>/submit/", WeekSubmitView.as_view(), name="week-submit"),
@@ -51,6 +54,7 @@ urlpatterns = [
     path("plan/template/", PlanTemplateDownloadView.as_view(), name="plan-template"),
     path("plan/import-excel/", PlanImportExcelView.as_view(), name="plan-import-excel"),
     path("plan/import-previous/", PlanImportPreviousQuarterView.as_view(), name="plan-import-previous"),
+    path("plan/migrate-quarter/", QuarterMigrateView.as_view(), name="plan-migrate-quarter"),
     path("plan/import-historical/", HistoricalQuarterImportView.as_view(), name="plan-import-historical"),
     path("plan/ai-harmonize/", PlanAIHarmonizeView.as_view(), name="plan-ai-harmonize"),
     path("plan/submissions/", PlanSubmissionListView.as_view(), name="plan-submissions"),

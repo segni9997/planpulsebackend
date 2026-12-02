@@ -18,7 +18,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from config.pagination import slice_page
-from organization.models import Office, SubCity
+from organization.models import Office, SubCity, Woreda
 from planning.models import MeasurementUnit
 from planning.services import current_quarter, week_state
 
@@ -460,6 +460,22 @@ class BootstrapView(APIView):
                         "translations": office_copy.get(office.id, {}),
                     }
                     for office in offices
+                ],
+                "woredas": [
+                    {
+                        "id": woreda.id,
+                        "name": woreda.name,
+                        "name_am": woreda.name_am,
+                        "code": woreda.code,
+                        "office_id": woreda.office_id,
+                        "office": woreda.office.name,
+                        "cluster_id": woreda.office.cluster_id,
+                    }
+                    for woreda in Woreda.objects.filter(
+                        tenant_id=user.tenant_id,
+                        is_active=True,
+                        office__in=offices,
+                    ).select_related("office")
                 ],
                 "units": [
                     {

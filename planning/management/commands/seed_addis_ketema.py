@@ -11,7 +11,7 @@ from django.utils import timezone
 
 from accounts.models import AuditLog, Language, PermissionRule, Role, RoleAssignment, Translation, User
 from accounts.scoping import ensure_subcity_admin_role
-from organization.models import Cluster, Office, SubCity, Tenant
+from organization.models import Cluster, Office, SubCity, Tenant, Woreda
 from planning.ethiopian import MONTHS, add_months, from_ethiopian
 from planning.models import (
     ActionItem,
@@ -25,6 +25,7 @@ from planning.models import (
     Quarter,
     Week,
     WeeklyActual,
+    WoredaWeeklyEntry,
 )
 
 CLUSTER_COLORS = ["teal", "blue", "amber", "violet", "rose", "teal", "blue", "amber", "violet"]
@@ -352,6 +353,7 @@ class Command(BaseCommand):
             admin.office = None
             admin.subcity = None
             admin.save(update_fields=["office", "subcity"])
+            Woreda.objects.all().delete()
             Office.objects.all().delete()
             Cluster.objects.all().delete()
             SubCity.objects.all().delete()
@@ -411,7 +413,7 @@ class Command(BaseCommand):
             ak_admin = User.objects.create_user(
                 username="ak_admin",
                 email="ak_admin@addisketema.gov.et",
-                password="pass",
+                password="segni1234",
                 display_name="Addis Ketema Sub-City Admin",
                 initials="AK",
                 tenant=tenant,
@@ -565,7 +567,108 @@ class Command(BaseCommand):
                             note=f"Approved {label} plan for Addis Ketema Sub-City.",
                         )
 
-            # 5. Create sample Central coordinator, Cluster coordinator, Cluster super admin & Office focal person
+            # 5. Seed fixed Woredas (Woreda 01-14) under all offices + WoredaWeeklyEntry breakdowns on key Actions
+            woreda_count = 0
+            woreda_entry_count = 0
+            all_offices = list(Office.objects.filter(tenant=tenant).order_by("id"))
+            office_woredas_map: dict[int, list[Woreda]] = {}
+            for off in all_offices:
+                w_list: list[Woreda] = []
+                for w_idx in range(1, 15):
+                    woreda_count += 1
+                    w_obj = Woreda.objects.create(
+                        tenant=tenant,
+                        office=off,
+                        code=f"W{w_idx:02d}",
+                        name=f"Woreda {w_idx:02d}",
+                        name_am=f"ወረዳ {w_idx:02d}",
+                        is_active=True,
+                    )
+                    w_list.append(w_obj)
+                office_woredas_map[off.id] = w_list
+
+            full_woreda_office_codes = {"REV", "TRD", "EDU", "HLT", "PSC", "JOB", "SEC"}
+            half_woreda_office_codes = {"URB", "CLN", "TRN"}
+            for off in all_offices:
+                if off.code not in full_woreda_office_codes and off.code not in half_woreda_office_codes:
+                    continue
+                first_goal = off.goals.order_by("id").first()
+                if not first_goal:
+                    continue
+                main_act = first_goal.actions.order_by("sort_order", "id").first()
+                if not main_act:
+                    continue
+                w_subset = office_woredas_map[off.id] if off.code in full_woreda_office_codes else office_woredas_map[off.id][:7]
+                main_act.execution_level = "WOREDA"
+                main_act.woreda = None
+
+                # Build per-Woreda weekly planned & actual values for Q1 (all 12 weeks) and Q2 (weeks 1..5 actuals, 1..12 planned)
+                q1_entries: list[WoredaWeeklyEntry] = []
+                q2_entries: list[WoredaWeeklyEntry] = []
+                q1_week_plan_sums: dict[int, Decimal] = {wk.id: Decimal("0") for wk in q1_weeks}
+                q1_week_act_sums: dict[int, Decimal] = {wk.id: Decimal("0") for wk in q1_weeks}
+                q2_week_plan_sums: dict[int, Decimal] = {wk.id: Decimal("0") for wk in q2_weeks}
+                q2_week_act_sums: dict[int, Decimal] = {wk.id: Decimal("0") for wk in q2_weeks}
+
+                for w_i, w_obj in enumerate(w_subset):
+                    base_w_plan = Decimal(str(5 + (w_i % 5) * 2))
+                    for wk_idx, week in enumerate(q1_weeks):
+                        act_factor = Decimal("1") if (w_i + wk_idx) % 3 == 0 else (Decimal("0.9") if (w_i + wk_idx) % 3 == 1 else Decimal("0.8"))
+                        w_act_val = Decimal(str(round(float(base_w_plan * act_factor))))
+                        q1_entries.append(
+                            WoredaWeeklyEntry(
+                                action=main_act,
+                                woreda=w_obj,
+                                week=week,
+                                planned_value=base_w_plan,
+                                actual_value=w_act_val,
+                                updated_by=ak_admin,
+                            )
+                        )
+                        q1_week_plan_sums[week.id] += base_w_plan
+                        q1_week_act_sums[week.id] += w_act_val
+
+                    for wk_idx, week in enumerate(q2_weeks):
+                        if wk_idx < 5:
+                            act_factor = Decimal("1.1") if (w_i + wk_idx) % 4 == 0 else (Decimal("0.9") if (w_i + wk_idx) % 2 == 0 else Decimal("0.7"))
+                            w_act_val = Decimal(str(round(float(base_w_plan * act_factor))))
+                        else:
+                            w_act_val = Decimal("0")
+                        q2_entries.append(
+                            WoredaWeeklyEntry(
+                                action=main_act,
+                                woreda=w_obj,
+                                week=week,
+                                planned_value=base_w_plan,
+                                actual_value=w_act_val,
+                                updated_by=ak_admin,
+                            )
+                        )
+                        q2_week_plan_sums[week.id] += base_w_plan
+                        q2_week_act_sums[week.id] += w_act_val
+
+                WoredaWeeklyEntry.objects.bulk_create(q1_entries + q2_entries)
+                woreda_entry_count += len(q1_entries) + len(q2_entries)
+
+                q1_total_target = sum(q1_week_plan_sums.values())
+                q2_total_target = sum(q2_week_plan_sums.values())
+                main_act.planned_target = q2_total_target
+                main_act.save(update_fields=["execution_level", "woreda", "planned_target"])
+                PeriodAllocation.objects.filter(action=main_act, quarter=q1).update(planned_target=q1_total_target)
+                PeriodAllocation.objects.filter(action=main_act, quarter=q2).update(planned_target=q2_total_target)
+
+                for wk in q1_weeks:
+                    WeeklyActual.objects.filter(action=main_act, week=wk).update(
+                        planned_value=q1_week_plan_sums[wk.id],
+                        actual_value=q1_week_act_sums[wk.id],
+                    )
+                for wk in q2_weeks:
+                    WeeklyActual.objects.filter(action=main_act, week=wk).update(
+                        planned_value=q2_week_plan_sums[wk.id],
+                        actual_value=q2_week_act_sums[wk.id],
+                    )
+
+            # 6. Create sample Central coordinator, Cluster coordinator & Office focal person
             first_cluster = Cluster.objects.filter(subcity=subcity).order_by("sort_order", "id").first()
             first_office = Office.objects.filter(cluster=first_cluster).order_by("id").first() if first_cluster else None
 
@@ -612,11 +715,11 @@ class Command(BaseCommand):
 
         self.stdout.write(
             self.style.SUCCESS(
-                f"Addis Ketema Sub-City seeded: 9 clusters, {office_count} offices, {action_count} actions across Q1 (replica with generated data) & Q2 (active)."
+                f"Addis Ketema Sub-City seeded: 9 clusters, {office_count} offices, {woreda_count} woredas, {action_count} actions across Q1 (replica) & Q2 (active)."
             )
         )
         self.stdout.write("  Admin:               admin / pass")
-        self.stdout.write("  Sub-City:            ak_admin / pass (Addis Ketema Sub-City)")
+        self.stdout.write("  Sub-City:            ak_admin / segni1234 (Addis Ketema Sub-City)")
         self.stdout.write("  Central coordinator: central_coord / pass")
         self.stdout.write("  Cluster coordinator: cluster_coord / pass")
         self.stdout.write("  Office focal person: focal_person / pass")

@@ -7,6 +7,10 @@ from .views import (
     OfficeListView,
     SubCityDetailView,
     SubCityListView,
+    WoredaBatchCreateView,
+    WoredaDetailView,
+    WoredaListView,
+    WoredaMappingSyncView,
 )
 
 urlpatterns = [
@@ -16,4 +20,8 @@ urlpatterns = [
     path("clusters/<int:cluster_id>/", ClusterDetailView.as_view(), name="cluster-detail"),
     path("offices/", OfficeListView.as_view(), name="office-list"),
     path("offices/<int:office_id>/", OfficeDetailView.as_view(), name="office-detail"),
+    path("woredas/", WoredaListView.as_view(), name="woreda-list"),
+    path("woredas/batch/", WoredaBatchCreateView.as_view(), name="woreda-batch"),
+    path("woredas/sync-mapping/", WoredaMappingSyncView.as_view(), name="woreda-sync-mapping"),
+    path("woredas/<int:woreda_id>/", WoredaDetailView.as_view(), name="woreda-detail"),
 ]

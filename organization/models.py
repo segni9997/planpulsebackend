@@ -96,3 +96,28 @@ class Office(models.Model):
 
     def __str__(self) -> str:
         return self.name
+
+
+class Woreda(models.Model):
+    """A sub-unit (Woreda) belonging to a single Office."""
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="woredas")
+    office = models.ForeignKey(Office, on_delete=models.CASCADE, related_name="woredas")
+    code = models.CharField(max_length=32, blank=True, default="")
+    name = models.CharField(max_length=120)
+    name_am = models.CharField(max_length=120, blank=True, default="")
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["office__name", "name"]
+        constraints = [
+            models.UniqueConstraint(fields=["office", "name"], name="unique_woreda_name_per_office"),
+        ]
+        indexes = [
+            models.Index(fields=["office"], name="org_woreda_office_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.office.name})"

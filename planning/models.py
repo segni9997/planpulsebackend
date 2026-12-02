@@ -103,6 +103,7 @@ class Goal(models.Model):
 
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="goals")
     office = models.ForeignKey(Office, on_delete=models.CASCADE, related_name="goals")
+    quarter = models.ForeignKey(Quarter, on_delete=models.CASCADE, null=True, blank=True, related_name="goals")
     code = models.CharField(max_length=24)
     vision = models.CharField(max_length=240, blank=True, default="")
     vision_am = models.CharField(max_length=240, blank=True, default="")
@@ -123,8 +124,17 @@ class Goal(models.Model):
 
 class ActionItem(models.Model):
     STATUSES = [("ON_TRACK", "On track"), ("AT_RISK", "At risk"), ("LAGGING", "Lagging")]
+    EXECUTION_LEVELS = [("OFFICE", "Office"), ("WOREDA", "Woreda")]
 
     goal = models.ForeignKey(Goal, on_delete=models.CASCADE, related_name="actions")
+    execution_level = models.CharField(max_length=10, choices=EXECUTION_LEVELS, default="OFFICE")
+    woreda = models.ForeignKey(
+        "organization.Woreda",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="actions",
+    )
     code = models.CharField(max_length=24)
     vision = models.CharField(max_length=240, blank=True, default="")
     vision_am = models.CharField(max_length=240, blank=True, default="")
@@ -209,6 +219,32 @@ class WeeklyActual(models.Model):
     @property
     def is_editable(self) -> bool:
         return self.approval_status in {"DRAFT", "REJECTED"} and not self.week.is_closed and not self.week.is_locked
+
+
+class WoredaWeeklyEntry(models.Model):
+    """Per-Woreda weekly planned target and actual execution under an ActionItem."""
+
+    action = models.ForeignKey(ActionItem, on_delete=models.CASCADE, related_name="woreda_entries")
+    woreda = models.ForeignKey("organization.Woreda", on_delete=models.PROTECT, related_name="weekly_entries")
+    week = models.ForeignKey(Week, on_delete=models.CASCADE, related_name="woreda_entries")
+    planned_value = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0"))
+    actual_value = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0"))
+    variance_remark = models.CharField(max_length=500, blank=True, default="")
+    updated_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["action_id", "woreda__name", "week__sequence"]
+        constraints = [
+            models.UniqueConstraint(fields=["action", "woreda", "week"], name="unique_woreda_entry_action_week"),
+        ]
+        indexes = [
+            models.Index(fields=["action", "week"]),
+            models.Index(fields=["woreda", "week"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.action_id}@{self.woreda_id} w{self.week.sequence}"
 
 
 class Approval(models.Model):

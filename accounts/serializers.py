@@ -23,6 +23,7 @@ RESOURCE_ACTIONS = {
     # are split on purpose: a planner may add the next quarter without being the
     # one who decides when the workspace switches to it.
     "PLANNING_CALENDAR": ["VIEW", "CREATE", "UPDATE", "ACTIVATE"],
+    "WOREDA": ["VIEW", "CREATE", "UPDATE", "DELETE"],
 }
 
 # One short sentence per action that is not obvious from its label. The access

@@ -11,12 +11,13 @@ from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from accounts.i18n import save_translation, translations_by_language
 from accounts.models import AuditLog
 from accounts.scoping import best_scope, has_capability, office_scope, scope_offices
-from organization.models import Office
+from organization.models import Office, Woreda
 
 from .ethiopian import (
     MONTHS,
@@ -39,6 +40,7 @@ from .models import (
     StatusThreshold,
     Week,
     WeeklyActual,
+    WoredaWeeklyEntry,
 )
 
 # Used until a tenant saves its own cut-offs; the reports screen writes the same
@@ -436,10 +438,20 @@ def week_of_quarter(quarter: Quarter, today: date | None = None) -> int:
     return weeks[0].sequence if today < weeks[0].starts_on else weeks[-1].sequence
 
 
+def goal_quarter_q(quarter: Quarter, prefix: str = ""):
+    """Scope Goals by quarter: legacy null-quarter Goals remain in Q1/Q2 of the active fiscal year."""
+    from django.db.models import Q
+
+    if quarter.sequence <= 2 and quarter.fiscal_year.is_active:
+        return Q(**{f"{prefix}quarter": quarter}) | Q(**{f"{prefix}quarter__isnull": True})
+    return Q(**{f"{prefix}quarter": quarter})
+
+
 def scoped_actions(user, quarter: Quarter, *, office_id=None, cluster_id=None, subcity_id=None, search=None):
     queryset = (
         ActionItem.objects.select_related("goal__office__cluster", "unit", "owner")
         .filter(goal__tenant_id=quarter.fiscal_year.tenant_id, goal__status="ACTIVE")
+        .filter(goal_quarter_q(quarter, "goal__"))
         .filter(goal__office_id__in=scope_offices(user).values("id"))
     )
     if office_id:
@@ -487,6 +499,30 @@ def action_rows(user, quarter: Quarter, **filters) -> list[dict]:
             week__quarter=quarter, action_id__in=action_ids
         ).select_related("week")
     }
+    woreda_entries_raw = list(
+        WoredaWeeklyEntry.objects.filter(week__quarter=quarter, action_id__in=action_ids)
+        .select_related("woreda", "week")
+        .order_by("woreda__name", "week__sequence")
+    )
+    woreda_entry_map: dict[int, dict[int, dict]] = {}
+    for entry in woreda_entries_raw:
+        by_w = woreda_entry_map.setdefault(entry.action_id, {})
+        wb = by_w.setdefault(
+            entry.woreda_id,
+            {
+                "woreda_id": entry.woreda_id,
+                "woreda": entry.woreda.name,
+                "woreda_am": entry.woreda.name_am,
+                "by_seq": {},
+            },
+        )
+        wb["by_seq"][entry.week.sequence] = {
+            "week_id": entry.week_id,
+            "sequence": entry.week.sequence,
+            "planned": float(entry.planned_value),
+            "actual": float(entry.actual_value),
+            "remark": entry.variance_remark,
+        }
 
     rows = []
     goal_copy = translations_by_language("goal")
@@ -529,6 +565,10 @@ def action_rows(user, quarter: Quarter, **filters) -> list[dict]:
                 "office_id": office.id,
                 "office": office.name,
                 "office_am": office.name_am,
+                "execution_level": action.execution_level,
+                "woreda_id": action.woreda_id,
+                "woreda": action.woreda.name if action.woreda_id else "",
+                "woreda_am": action.woreda.name_am if action.woreda_id else "",
                 "cluster_id": cluster.id,
                 "cluster": cluster.name,
                 "cluster_am": cluster.name_am,
@@ -550,6 +590,29 @@ def action_rows(user, quarter: Quarter, **filters) -> list[dict]:
                     "cluster": cluster_copy.get(cluster.id, {}),
                 },
                 "weeks": week_payload,
+                "has_woreda_breakdown": action.id in woreda_entry_map,
+                "activated_woreda_ids": list(woreda_entry_map.get(action.id, {}).keys()),
+                "woreda_entries": [
+                    {
+                        "woreda_id": wb["woreda_id"],
+                        "woreda": wb["woreda"],
+                        "woreda_am": wb["woreda_am"],
+                        "weeks": [
+                            wb["by_seq"].get(
+                                w.sequence,
+                                {
+                                    "week_id": w.id,
+                                    "sequence": w.sequence,
+                                    "planned": 0.0,
+                                    "actual": 0.0,
+                                    "remark": "",
+                                },
+                            )
+                            for w in weeks
+                        ],
+                    }
+                    for wb in woreda_entry_map.get(action.id, {}).values()
+                ],
             }
         )
     return rows
@@ -565,6 +628,119 @@ def _to_decimal(raw) -> Decimal:
     if value > Decimal("1000000000"):
         raise ValidationError("Actual value is too large.")
     return value.quantize(Decimal("0.01"))
+
+
+@transaction.atomic
+def save_woreda_entries(user, items: list[dict]) -> list[WoredaWeeklyEntry]:
+    """Save per-Woreda weekly plan/actual entries and roll up sums into parent WeeklyActual."""
+    if not items:
+        return []
+    can_edit_plan = has_capability(user, "PLAN", "CREATE", "UPDATE")
+    can_edit_actual = has_capability(user, "WEEKLY_ACTUAL", "CREATE", "UPDATE")
+    if not (can_edit_plan or can_edit_actual):
+        raise PermissionDenied("You cannot edit Woreda plan or weekly actual entries.")
+
+    scope = office_scope(user)
+    can_edit_past = has_capability(user, "WEEKLY_ACTUAL", "EDIT_PAST")
+    saved: list[WoredaWeeklyEntry] = []
+    affected_pairs: dict[tuple[int, int], tuple[ActionItem, Week, bool, bool]] = {}
+
+    for idx, item in enumerate(items, start=1):
+        try:
+            action = ActionItem.objects.select_related("goal__office").get(pk=item.get("action_id"))
+            woreda = Woreda.objects.get(pk=item.get("woreda_id"))
+            week = Week.objects.select_related("quarter").get(pk=item.get("week_id"))
+        except (ActionItem.DoesNotExist, Woreda.DoesNotExist, Week.DoesNotExist) as exc:
+            raise ValidationError(f"Row {idx}: unknown action, woreda, or week.") from exc
+
+        if action.goal.office.tenant_id != user.tenant_id or woreda.tenant_id != user.tenant_id:
+            raise PermissionDenied(f"Row {idx}: record belongs to another tenant.")
+        if not scope.allows(action.goal.office_id):
+            raise PermissionDenied(f"Row {idx}: {action.goal.office.name} is outside your scope.")
+        if woreda.office_id != action.goal.office_id:
+            raise ValidationError(f"Row {idx}: Woreda '{woreda.name}' does not belong to {action.goal.office.name}.")
+
+        has_plan = "planned_value" in item and item.get("planned_value") is not None
+        has_actual = "actual_value" in item and item.get("actual_value") is not None
+        if has_plan and not can_edit_plan:
+            raise PermissionDenied("You cannot edit Woreda plan targets.")
+        if has_actual and not can_edit_actual:
+            raise PermissionDenied("You cannot edit Woreda weekly actuals.")
+
+        if has_actual:
+            state = week_state(week)
+            if week.is_locked:
+                raise ValidationError(f"Row {idx}: week {week.sequence} is locked.")
+            if state == WEEK_CLOSED and not can_edit_past:
+                raise ValidationError(f"Row {idx}: week {week.sequence} is closed.")
+            if state == WEEK_UPCOMING:
+                raise ValidationError(f"Row {idx}: week {week.sequence} opens on {week.starts_on.isoformat()}.")
+
+        entry, _ = WoredaWeeklyEntry.objects.select_for_update().get_or_create(
+            action=action,
+            woreda=woreda,
+            week=week,
+        )
+        if has_plan:
+            entry.planned_value = _to_decimal(item.get("planned_value"))
+        if has_actual:
+            entry.actual_value = _to_decimal(item.get("actual_value"))
+        if "variance_remark" in item and item.get("variance_remark") is not None:
+            entry.variance_remark = str(item.get("variance_remark"))[:500]
+        entry.updated_by = user
+        entry.save()
+        saved.append(entry)
+
+        prev = affected_pairs.get((action.id, week.id))
+        affected_pairs[(action.id, week.id)] = (
+            action,
+            week,
+            (prev[2] if prev else False) or has_plan,
+            (prev[3] if prev else False) or has_actual,
+        )
+
+    # Roll up Woreda sums into parent WeeklyActual (prevents double-counting)
+    for (action_id, week_id), (action, week, touch_plan, touch_actual) in affected_pairs.items():
+        agg = WoredaWeeklyEntry.objects.filter(action_id=action_id, week_id=week_id).aggregate(
+            total_plan=Sum("planned_value"),
+            total_actual=Sum("actual_value"),
+        )
+        parent, _ = WeeklyActual.objects.select_for_update().get_or_create(
+            action=action,
+            week=week,
+            defaults={"planned_value": Decimal("0"), "actual_value": Decimal("0")},
+        )
+        if touch_plan:
+            parent.planned_value = agg["total_plan"] or Decimal("0")
+        if touch_actual:
+            parent.actual_value = agg["total_actual"] or Decimal("0")
+            if parent.approval_status in {"SUBMITTED", "APPROVED", "REJECTED"}:
+                parent.approval_status = "DRAFT"
+        parent.save()
+
+    # If quarterly plan targets changed via Woreda breakdown, sync parent PeriodAllocation & ActionItem target
+    touched_plan_actions = {(action.id, week.quarter_id): action for action, week, touch_plan, _ in affected_pairs.values() if touch_plan}
+    for (action_id, quarter_id), action in touched_plan_actions.items():
+        q_plan_sum = WeeklyActual.objects.filter(action_id=action_id, week__quarter_id=quarter_id).aggregate(
+            total=Sum("planned_value")
+        )["total"] or Decimal("0")
+        PeriodAllocation.objects.update_or_create(
+            action=action,
+            quarter_id=quarter_id,
+            defaults={"planned_target": q_plan_sum},
+        )
+        action.planned_target = q_plan_sum
+        action.save(update_fields=["planned_target"])
+
+    AuditLog.objects.create(
+        tenant_id=user.tenant_id,
+        actor=user,
+        resource="WOREDA",
+        action="UPDATE",
+        entity_id=f"woreda-entries:{len(saved)}",
+        payload={"count": len(saved)},
+    )
+    return saved
 
 
 @transaction.atomic
@@ -952,6 +1128,14 @@ def decide_approval(user, approval: Approval, decision: str, note: str = "") -> 
     return approval
 
 
+def achievement_pct(actual: float | Decimal, planned: float | Decimal) -> float:
+    """Exact uncapped achievement percentage: (actual / planned) * 100."""
+    planned_f = float(planned or 0)
+    if planned_f <= 0:
+        return 0.0
+    return round((float(actual or 0) / planned_f) * 100, 1)
+
+
 def attainment(action: ActionItem, week_sequence: int, values: dict[int, Decimal], target: Decimal) -> float:
     """Cumulative attainment as a fraction of the quarter target."""
     if target <= 0:
@@ -982,11 +1166,11 @@ def overview(user, quarter: Quarter) -> dict:
             {
                 "sequence": sequence,
                 "actual": round(totals_by_week.get(sequence, 0.0), 2),
-                "completion": round(min(cumulative / targets, 1) * 100, 1) if targets else 0.0,
+                "completion": achievement_pct(cumulative, targets),
             }
         )
 
-    completion = round(min(cumulative / targets, 1) * 100, 1) if targets else 0.0
+    completion = achievement_pct(cumulative, targets)
     elapsed = max(current_sequence, 1) / max(len(weeks), 1)
     ideal = elapsed * 100
 
@@ -1025,11 +1209,11 @@ def overview(user, quarter: Quarter) -> dict:
 
     clusters = []
     for bucket in cluster_map.values():
-        pct = min(bucket["actual"] / bucket["target"], 1) * 100 if bucket["target"] else 0
+        pct = achievement_pct(bucket["actual"], bucket["target"])
         clusters.append(
             {
                 **bucket,
-                "completion": round(pct, 1),
+                "completion": pct,
                 "state": "on_track" if pct >= ideal else "at_risk" if pct >= ideal - 15 else "lagging",
             }
         )

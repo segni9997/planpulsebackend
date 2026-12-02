@@ -16,7 +16,7 @@ from accounts.audit import record
 from accounts.i18n import save_translation, translations_by_language
 from accounts.scoping import can_touch_office, has_capability, scope_offices
 from config.pagination import paginated_response
-from organization.models import Office
+from organization.models import Office, Woreda
 from .models import (
     ActionItem,
     Approval,
@@ -26,6 +26,7 @@ from .models import (
     Quarter,
     Week,
     WeeklyActual,
+    WoredaWeeklyEntry,
 )
 from .serializers import approval_payload, translation_maps
 from .services import (
@@ -33,7 +34,9 @@ from .services import (
     approvals_queryset,
     current_quarter,
     decide_approval,
+    goal_quarter_q,
     invalidate_plan_submission,
+    save_woreda_entries,
     submit_week,
     upsert_actuals,
     week_state,
@@ -169,6 +172,22 @@ def _parse_deadline(raw):
     if timezone.is_naive(value):
         value = timezone.make_aware(value, timezone.get_current_timezone())
     return value
+
+
+class WoredaEntryBulkView(APIView):
+    """Save per-Woreda weekly plan/actual entries and roll sums up to WeeklyActual."""
+
+    def post(self, request):
+        items = request.data.get("items") or []
+        if not isinstance(items, list):
+            return Response({"detail": "Send a list under `items`."}, status=400)
+        try:
+            saved = save_woreda_entries(request.user, items)
+        except PermissionDenied as exc:
+            return Response({"detail": str(exc)}, status=403)
+        except DjangoValidationError as exc:
+            return Response({"detail": "; ".join(exc.messages)}, status=400)
+        return Response({"saved": len(saved), "ids": [entry.id for entry in saved]})
 
 
 class WeekListView(APIView):
@@ -530,6 +549,17 @@ class ActionCreateView(APIView):
         if not title:
             return Response({"detail": "Describe the job to do.", "field": "action"}, status=400)
 
+        quarter_id = request.data.get("quarter_id")
+        quarter = None
+        if quarter_id:
+            quarter = Quarter.objects.filter(
+                pk=quarter_id, fiscal_year__tenant_id=request.user.tenant_id
+            ).first()
+            if quarter is None:
+                return Response({"detail": "Quarter not found.", "field": "quarter_id"}, status=404)
+        if quarter is None:
+            quarter = current_quarter(request.user.tenant_id)
+
         goal = None
         goal_id = request.data.get("goal_id")
         if goal_id:
@@ -540,11 +570,11 @@ class ActionCreateView(APIView):
             goal_title = str(request.data.get("goal") or "").strip()[:240]
             if not goal_title:
                 return Response({"detail": "Pick an outcome or name a new one.", "field": "goal"}, status=400)
-            goal = Goal.objects.filter(office=office, title__iexact=goal_title).first()
+            goal_qs = Goal.objects.filter(office=office, title__iexact=goal_title)
+            if quarter is not None:
+                goal_qs = goal_qs.filter(goal_quarter_q(quarter))
+            goal = goal_qs.first()
             if goal is None:
-                code = f"G-{office.code or office.id}"[:24]
-                if Goal.objects.filter(tenant_id=request.user.tenant_id, code=code).exists():
-                    code = f"G-{office.code or office.id}-{Goal.objects.count() + 1}"[:24]
                 base_code = f"G-{office.code or office.id}"[:20]
                 code = base_code
                 suffix = Goal.objects.filter(tenant_id=request.user.tenant_id).count() + 1
@@ -554,6 +584,7 @@ class ActionCreateView(APIView):
                 goal = Goal.objects.create(
                     tenant=request.user.tenant,
                     office=office,
+                    quarter=quarter,
                     code=code,
                     title=goal_title,
                     title_am=str(request.data.get("goal_am") or "").strip()[:240],
@@ -573,6 +604,55 @@ class ActionCreateView(APIView):
         action_status = str(request.data.get("status") or "ON_TRACK").upper()
         if action_status not in dict(ActionItem.STATUSES):
             action_status = "ON_TRACK"
+
+        execution_level = str(request.data.get("execution_level") or "OFFICE").upper()
+        if execution_level not in dict(ActionItem.EXECUTION_LEVELS):
+            execution_level = "OFFICE"
+        woreda = None
+        woreda_id = request.data.get("woreda_id")
+        raw_woreda_ids = request.data.get("woreda_ids")
+        raw_woreda_codes = request.data.get("woreda_codes")
+        selected_woredas: list[Woreda] = []
+        if execution_level == "WOREDA":
+            if isinstance(raw_woreda_ids, list) and len(raw_woreda_ids) > 0:
+                clean_ids = [int(x) for x in raw_woreda_ids if str(x).isdigit()]
+                selected_woredas = list(
+                    Woreda.objects.filter(pk__in=clean_ids, office=office, tenant_id=request.user.tenant_id)
+                )
+                if len(selected_woredas) != len(set(clean_ids)) or not selected_woredas:
+                    return Response(
+                        {"detail": "One or more selected Woredas do not belong to this office.", "field": "woreda_ids"},
+                        status=400,
+                    )
+            elif isinstance(raw_woreda_codes, list) and len(raw_woreda_codes) > 0:
+                for raw_c in raw_woreda_codes:
+                    c_str = str(raw_c).strip().upper()[:32]
+                    if not c_str:
+                        continue
+                    num_part = "".join(ch for ch in c_str if ch.isdigit())
+                    idx_num = int(num_part) if num_part else None
+                    w_name = f"Woreda {idx_num:02d}" if idx_num is not None else c_str
+                    w_am = f"ወረዳ {idx_num:02d}" if idx_num is not None else c_str
+                    w_obj, _ = Woreda.objects.get_or_create(
+                        office=office,
+                        name=w_name,
+                        defaults={
+                            "tenant_id": request.user.tenant_id,
+                            "name_am": w_am,
+                            "code": c_str,
+                            "is_active": True,
+                        },
+                    )
+                    selected_woredas.append(w_obj)
+            elif woreda_id:
+                woreda = Woreda.objects.filter(pk=int(woreda_id), office=office, tenant_id=request.user.tenant_id).first()
+                if woreda is None:
+                    return Response({"detail": "Selected Woreda does not belong to this office.", "field": "woreda_id"}, status=400)
+            else:
+                return Response(
+                    {"detail": "Select at least one Woreda for Woreda-level activities.", "field": "woreda_ids"},
+                    status=400,
+                )
 
         if target > Decimal("0") and request.data.get("weekly_plans"):
             weekly_plans = request.data.get("weekly_plans")
@@ -604,20 +684,11 @@ class ActionCreateView(APIView):
         vision_am = str(request.data.get("vision_am") or "").strip()[:240]
         last = ActionItem.objects.filter(goal__office=office).order_by("-sort_order").first()
 
-        quarter_id = request.data.get("quarter_id")
-        quarter = None
-        if quarter_id:
-            quarter = Quarter.objects.filter(
-                pk=quarter_id, fiscal_year__tenant_id=request.user.tenant_id
-            ).first()
-            if quarter is None:
-                return Response({"detail": "Quarter not found.", "field": "quarter_id"}, status=404)
-        if quarter is None:
-            quarter = current_quarter(request.user.tenant_id)
-
         with transaction.atomic():
             action = ActionItem.objects.create(
                 goal=goal,
+                execution_level=execution_level,
+                woreda=woreda,
                 code=_next_action_code(goal),
                 title=title,
                 title_am=str(request.data.get("action_am") or "").strip()[:240],
@@ -628,15 +699,69 @@ class ActionCreateView(APIView):
                 status=action_status,
                 sort_order=(last.sort_order + 1) if last else 0,
             )
-            quarter = current_quarter(request.user.tenant_id)
+            if quarter is None:
+                quarter = current_quarter(request.user.tenant_id)
             if quarter is not None:
                 invalidate_plan_submission(office.id, quarter.id)
                 PeriodAllocation.objects.create(
                     action=action, quarter=quarter, planned_target=target, sort_order=action.sort_order
                 )
+                weeks = list(quarter.weeks.order_by("sequence"))
+                raw_woreda_plans = request.data.get("woreda_plans") or {}
+                if selected_woredas and weeks:
+                    first_week = weeks[0]
+                    entries_to_create: list[WoredaWeeklyEntry] = []
+                    for sel_w in selected_woredas:
+                        w_week_map = None
+                        if isinstance(raw_woreda_plans, dict):
+                            w_week_map = raw_woreda_plans.get(str(sel_w.id)) or raw_woreda_plans.get(sel_w.code)
+                        if isinstance(w_week_map, dict) and w_week_map:
+                            created_for_w = False
+                            for wk in weeks:
+                                raw_v = w_week_map.get(str(wk.sequence)) or w_week_map.get(wk.sequence)
+                                if raw_v is not None:
+                                    try:
+                                        p_val = _decimal(raw_v, field=f"Week {wk.sequence}")
+                                    except DjangoValidationError:
+                                        p_val = Decimal("0")
+                                    if p_val != Decimal("0") or wk.id == first_week.id:
+                                        entries_to_create.append(
+                                            WoredaWeeklyEntry(
+                                                action=action,
+                                                woreda=sel_w,
+                                                week=wk,
+                                                planned_value=p_val,
+                                                actual_value=Decimal("0"),
+                                                updated_by=request.user,
+                                            )
+                                        )
+                                        created_for_w = True
+                            if not created_for_w:
+                                entries_to_create.append(
+                                    WoredaWeeklyEntry(
+                                        action=action,
+                                        woreda=sel_w,
+                                        week=first_week,
+                                        planned_value=Decimal("0"),
+                                        actual_value=Decimal("0"),
+                                        updated_by=request.user,
+                                    )
+                                )
+                        else:
+                            entries_to_create.append(
+                                WoredaWeeklyEntry(
+                                    action=action,
+                                    woreda=sel_w,
+                                    week=first_week,
+                                    planned_value=Decimal("0"),
+                                    actual_value=Decimal("0"),
+                                    updated_by=request.user,
+                                )
+                            )
+                    if entries_to_create:
+                        WoredaWeeklyEntry.objects.bulk_create(entries_to_create, ignore_conflicts=True)
                 weekly_plans = request.data.get("weekly_plans")
                 if weekly_plans:
-                    weeks = list(quarter.weeks.order_by("sequence"))
                     for week in weeks:
                         val = None
                         if isinstance(weekly_plans, dict):
@@ -727,6 +852,114 @@ class ActionDetailView(APIView):
             action.title_am = str(request.data.get("action_am") or request.data.get("title_am") or "").strip()[:240]
         if "status" in request.data and request.data.get("status") in dict(ActionItem.STATUSES):
             action.status = request.data["status"]
+        if (
+            "execution_level" in request.data
+            or "woreda_id" in request.data
+            or "woreda_ids" in request.data
+            or "woreda_codes" in request.data
+        ):
+            new_level = str(request.data.get("execution_level") or action.execution_level).upper()
+            if new_level not in dict(ActionItem.EXECUTION_LEVELS):
+                return Response({"detail": "Invalid execution level.", "field": "execution_level"}, status=400)
+            q_id = request.data.get("quarter_id")
+            active_q = (
+                Quarter.objects.filter(pk=q_id, fiscal_year__tenant_id=request.user.tenant_id).first()
+                if q_id
+                else current_quarter(request.user.tenant_id)
+            )
+            if new_level == "OFFICE":
+                action.execution_level = "OFFICE"
+                action.woreda = None
+                if active_q is not None:
+                    WoredaWeeklyEntry.objects.filter(
+                        action=action, week__quarter=active_q, actual_value=Decimal("0")
+                    ).delete()
+            else:
+                raw_wids = request.data.get("woreda_ids")
+                raw_wcodes = request.data.get("woreda_codes")
+                wid = request.data.get("woreda_id", action.woreda_id)
+                selected_woredas: list[Woreda] = []
+                if isinstance(raw_wids, list) and len(raw_wids) > 0:
+                    clean_ids = [int(x) for x in raw_wids if str(x).isdigit()]
+                    found_by_id = list(
+                        Woreda.objects.filter(
+                            pk__in=clean_ids, office=action.goal.office, tenant_id=request.user.tenant_id
+                        )
+                    )
+                    if len(found_by_id) != len(set(clean_ids)):
+                        return Response(
+                            {"detail": "One or more selected Woredas do not belong to this office.", "field": "woreda_ids"},
+                            status=400,
+                        )
+                    selected_woredas.extend(found_by_id)
+                if isinstance(raw_wcodes, list) and len(raw_wcodes) > 0:
+                    existing_sel_ids = {w.id for w in selected_woredas}
+                    for raw_c in raw_wcodes:
+                        c_str = str(raw_c).strip().upper()[:32]
+                        if not c_str:
+                            continue
+                        num_part = "".join(ch for ch in c_str if ch.isdigit())
+                        idx_num = int(num_part) if num_part else None
+                        w_name = f"Woreda {idx_num:02d}" if idx_num is not None else c_str
+                        w_am = f"ወረዳ {idx_num:02d}" if idx_num is not None else c_str
+                        w_obj, _ = Woreda.objects.get_or_create(
+                            office=action.goal.office,
+                            name=w_name,
+                            defaults={
+                                "tenant_id": request.user.tenant_id,
+                                "name_am": w_am,
+                                "code": c_str,
+                                "is_active": True,
+                            },
+                        )
+                        if not w_obj.is_active:
+                            w_obj.is_active = True
+                            w_obj.save(update_fields=["is_active"])
+                        if w_obj.id not in existing_sel_ids:
+                            selected_woredas.append(w_obj)
+                            existing_sel_ids.add(w_obj.id)
+                if not selected_woredas and wid:
+                    w_obj = Woreda.objects.filter(
+                        pk=int(wid), office=action.goal.office, tenant_id=request.user.tenant_id
+                    ).first()
+                    if w_obj is None:
+                        return Response({"detail": "Selected Woreda does not belong to this office.", "field": "woreda_id"}, status=400)
+                    action.woreda = w_obj
+                    selected_woredas = [w_obj]
+                if not selected_woredas:
+                    return Response(
+                        {"detail": "Select at least one Woreda for Woreda-level activities.", "field": "woreda_ids"},
+                        status=400,
+                    )
+                action.execution_level = "WOREDA"
+                if not wid or isinstance(raw_wids, list) or isinstance(raw_wcodes, list):
+                    action.woreda = None
+                if active_q is not None and selected_woredas:
+                    sel_ids = {w.id for w in selected_woredas}
+                    WoredaWeeklyEntry.objects.filter(
+                        action=action, week__quarter=active_q, actual_value=Decimal("0")
+                    ).exclude(woreda_id__in=sel_ids).delete()
+                    first_week = active_q.weeks.order_by("sequence").first()
+                    if first_week is not None:
+                        existing_wids = set(
+                            WoredaWeeklyEntry.objects.filter(action=action, week__quarter=active_q).values_list(
+                                "woreda_id", flat=True
+                            )
+                        )
+                        to_add = [
+                            WoredaWeeklyEntry(
+                                action=action,
+                                woreda=sel_w,
+                                week=first_week,
+                                planned_value=Decimal("0"),
+                                actual_value=Decimal("0"),
+                                updated_by=request.user,
+                            )
+                            for sel_w in selected_woredas
+                            if sel_w.id not in existing_wids
+                        ]
+                        if to_add:
+                            WoredaWeeklyEntry.objects.bulk_create(to_add, ignore_conflicts=True)
         if "unit_code" in request.data:
             unit = MeasurementUnit.objects.filter(code=request.data.get("unit_code")).first()
             if unit is None:
@@ -918,12 +1151,15 @@ class GoalListView(APIView):
     def get(self, request):
         if not has_capability(request.user, "PLAN", "VIEW"):
             return Response({"detail": "You cannot view outcomes."}, status=403)
+        quarter = resolve_quarter(request)
         goals = (
             Goal.objects.filter(tenant_id=request.user.tenant_id)
             .select_related("office__cluster")
             .prefetch_related("actions")
             .order_by("office__name", "code")
         )
+        if quarter is not None:
+            goals = goals.filter(goal_quarter_q(quarter))
         office_id = request.query_params.get("office")
         if office_id and str(office_id).isdigit():
             goals = goals.filter(office_id=int(office_id))
@@ -984,9 +1220,16 @@ class GoalListView(APIView):
             if Goal.objects.filter(tenant_id=request.user.tenant_id, code=code).exists():
                 code = f"G-{office.code or office.id}-{Goal.objects.count() + 1}"[:24]
 
+        quarter_id = request.data.get("quarter_id")
+        quarter = (
+            Quarter.objects.filter(pk=quarter_id, fiscal_year__tenant_id=request.user.tenant_id).first()
+            if quarter_id
+            else current_quarter(request.user.tenant_id)
+        )
         goal = Goal.objects.create(
             tenant=request.user.tenant,
             office=office,
+            quarter=quarter,
             code=code,
             title=title,
             title_am=title_am,
@@ -1203,4 +1446,122 @@ class SubmitOptionsView(APIView):
                     for office in offices
                 ],
             }
+        )
+
+
+class QuarterMigrateView(APIView):
+    """Migrate Goal, Objective, and Action Item structure (whole or partial) from a previous Quarter."""
+
+    def post(self, request):
+        if not has_capability(request.user, "PLAN", "CREATE"):
+            return Response({"detail": "You cannot migrate plans."}, status=403)
+        target_qid = request.data.get("target_quarter_id")
+        if not target_qid:
+            return Response({"detail": "target_quarter_id is required.", "field": "target_quarter_id"}, status=400)
+        target_q = Quarter.objects.filter(
+            pk=int(target_qid), fiscal_year__tenant_id=request.user.tenant_id
+        ).select_related("fiscal_year").first()
+        if target_q is None:
+            return Response({"detail": "Target quarter not found.", "field": "target_quarter_id"}, status=404)
+
+        source_qid = request.data.get("source_quarter_id")
+        if source_qid:
+            source_q = Quarter.objects.filter(
+                pk=int(source_qid), fiscal_year__tenant_id=request.user.tenant_id
+            ).select_related("fiscal_year").first()
+        else:
+            source_q = (
+                Quarter.objects.filter(fiscal_year__tenant_id=request.user.tenant_id)
+                .filter(end_date__lt=target_q.start_date)
+                .order_by("-end_date")
+                .first()
+            )
+        if source_q is None:
+            return Response({"detail": "No previous quarter found to migrate from."}, status=404)
+
+        allowed_office_ids = set(scope_offices(request.user).values_list("id", flat=True))
+        src_actions_qs = (
+            ActionItem.objects.select_related("goal__office", "unit")
+            .filter(goal__tenant_id=request.user.tenant_id, goal__office_id__in=allowed_office_ids)
+            .filter(goal_quarter_q(source_q, "goal__"))
+            .order_by("goal__office_id", "goal__code", "sort_order", "id")
+        )
+        raw_action_ids = request.data.get("action_ids")
+        if isinstance(raw_action_ids, list) and len(raw_action_ids) > 0:
+            clean_ids = [int(x) for x in raw_action_ids if str(x).isdigit()]
+            src_actions_qs = src_actions_qs.filter(pk__in=clean_ids)
+
+        src_actions = list(src_actions_qs)
+        if not src_actions:
+            return Response({"detail": "No source actions selected or found to migrate."}, status=400)
+
+        migrated_goals = 0
+        migrated_actions = 0
+        with transaction.atomic():
+            goal_map: dict[tuple[int, str], Goal] = {
+                (g.office_id, g.title.strip().lower()): g
+                for g in Goal.objects.filter(tenant_id=request.user.tenant_id, quarter=target_q)
+            }
+            for src_act in src_actions:
+                src_goal = src_act.goal
+                g_key = (src_goal.office_id, src_goal.title.strip().lower())
+                tgt_goal = goal_map.get(g_key)
+                if tgt_goal is None:
+                    base_code = f"G-{src_goal.office.code or src_goal.office_id}"[:20]
+                    code = base_code
+                    suffix = Goal.objects.filter(tenant_id=request.user.tenant_id).count() + 1
+                    while Goal.objects.filter(tenant_id=request.user.tenant_id, code=code).exists():
+                        code = f"{base_code}-{suffix}"[:24]
+                        suffix += 1
+                    tgt_goal = Goal.objects.create(
+                        tenant_id=request.user.tenant_id,
+                        office_id=src_goal.office_id,
+                        quarter=target_q,
+                        code=code,
+                        vision=src_goal.vision,
+                        vision_am=src_goal.vision_am,
+                        title=src_goal.title,
+                        title_am=src_goal.title_am,
+                        status="ACTIVE",
+                        weight=src_goal.weight,
+                    )
+                    goal_map[g_key] = tgt_goal
+                    migrated_goals += 1
+
+                if ActionItem.objects.filter(goal=tgt_goal, title__iexact=src_act.title).exists():
+                    continue
+                new_act = ActionItem.objects.create(
+                    goal=tgt_goal,
+                    execution_level="OFFICE",
+                    woreda=None,
+                    code=_next_action_code(tgt_goal),
+                    vision=src_act.vision,
+                    vision_am=src_act.vision_am,
+                    title=src_act.title,
+                    title_am=src_act.title_am,
+                    unit=src_act.unit,
+                    planned_target=Decimal("0"),
+                    status="ON_TRACK",
+                    sort_order=src_act.sort_order,
+                )
+                PeriodAllocation.objects.create(
+                    action=new_act,
+                    quarter=target_q,
+                    planned_target=Decimal("0"),
+                    sort_order=new_act.sort_order,
+                )
+                migrated_actions += 1
+
+            invalidate_plan_submission(None, target_q.id) if False else None
+            for office_id in {a.goal.office_id for a in src_actions}:
+                invalidate_plan_submission(office_id, target_q.id)
+
+        return Response(
+            {
+                "target_quarter_id": target_q.id,
+                "source_quarter_id": source_q.id,
+                "migrated_goals": migrated_goals,
+                "migrated_actions": migrated_actions,
+            },
+            status=200,
         )

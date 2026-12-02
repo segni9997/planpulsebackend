@@ -24,7 +24,16 @@ from planning.services import (
 )
 from planning.views import resolve_quarter
 
+from .analytics import build_analytics_payload
+from .configurable_reports import (
+    REPORT_SECTIONS,
+    build_configurable_docx_report,
+    build_configurable_html_report,
+    build_multi_sheet_xlsx,
+    normalize_sections,
+)
 from .docx import build_docx_report
+from .pptx import build_executive_pptx_report
 from .xlsx import build_ethiopian_report, build_report, number, percent, status as status_cell
 
 STATUS_LABEL = {"on_track": "On track", "at_risk": "At risk", "lagging": "Lagging"}
@@ -208,6 +217,77 @@ class ThresholdView(APIView):
         return Response(status_thresholds(request.user.tenant_id))
 
 
+class ReportAnalyticsView(APIView):
+    """Multi-level analytics (Overall, Cluster, Office, Woreda), trends & pace forecasts."""
+
+    def get(self, request):
+        if not has_capability(request.user, "SUMMARY_REPORT", "VIEW"):
+            return Response({"detail": "You cannot view analytics reports."}, status=403)
+        quarter = resolve_quarter(request) or current_quarter(request.user.tenant_id)
+        if quarter is None:
+            return Response({"detail": "No active quarter."}, status=404)
+        try:
+            start = parse_date(request.query_params.get("start"))
+            end = parse_date(request.query_params.get("end"))
+        except ValueError as error:
+            return Response({"detail": str(error)}, status=400)
+        level = (request.query_params.get("level") or "overall").strip().lower()
+        if level not in {"overall", "cluster", "office"}:
+            level = "overall"
+        cid = request.query_params.get("cluster")
+        oid = request.query_params.get("office")
+        wid = request.query_params.get("woreda")
+        include_ai = str(request.query_params.get("include_ai") or "").lower() in {"1", "true", "yes"}
+        payload = build_analytics_payload(
+            request.user,
+            quarter,
+            level=level,
+            cluster_id=int(cid) if cid and str(cid).isdigit() else None,
+            office_id=int(oid) if oid and str(oid).isdigit() else None,
+            woreda_id=int(wid) if wid and str(wid).isdigit() else None,
+            start=start,
+            end=end,
+            lang=request_language(request),
+            include_ai=include_ai,
+        )
+        payload["available_sections"] = [
+            {"id": sid, "label": en, "label_am": am} for sid, en, am in REPORT_SECTIONS
+        ]
+        return Response(payload)
+
+
+class ReportAiInsightsView(APIView):
+    """On-demand AI-generated insights and recommendations (read-only)."""
+
+    def post(self, request):
+        if not has_capability(request.user, "SUMMARY_REPORT", "VIEW"):
+            return Response({"detail": "You cannot generate AI insights."}, status=403)
+        quarter = resolve_quarter(request) or current_quarter(request.user.tenant_id)
+        if quarter is None:
+            return Response({"detail": "No active quarter."}, status=404)
+        level = (request.data.get("level") or "overall").strip().lower()
+        cid = request.data.get("cluster")
+        oid = request.data.get("office")
+        wid = request.data.get("woreda")
+        payload = build_analytics_payload(
+            request.user,
+            quarter,
+            level=level if level in {"overall", "cluster", "office"} else "overall",
+            cluster_id=int(cid) if cid and str(cid).isdigit() else None,
+            office_id=int(oid) if oid and str(oid).isdigit() else None,
+            woreda_id=int(wid) if wid and str(wid).isdigit() else None,
+            lang=request_language(request),
+            include_ai=True,
+        )
+        return Response(
+            {
+                "ai_insights": payload["ai_insights"],
+                "forecast": payload["forecast"],
+                "underperforming": payload["underperforming"],
+            }
+        )
+
+
 class ExportView(APIView):
     """Quarter report as Excel or CSV, matching the filters and language.
 
@@ -308,7 +388,7 @@ class ExportView(APIView):
         for r in sorted_rows:
             weeks = [week for week in r["weeks"] if week["sequence"] in visible_sequences]
             total = sum(week["actual"] for week in weeks)
-            completion = round(min(total / r["target"], 1) * 100, 1) if r["target"] else 0.0
+            completion = round((total / r["target"]) * 100, 1) if r["target"] else 0.0
             state = status_for(completion, thresholds)
             if wanted_status not in ("", "all") and wanted_status != state:
                 continue
@@ -365,24 +445,84 @@ class ExportView(APIView):
             period_str = f"Period: {start or quarter.start_date} to {end or quarter.end_date}"
             gen_str = f"Generated: {timezone.now():%Y-%m-%d %H:%M}"
 
+        wanted_sections = request.query_params.get("sections")
+        wanted_level = (request.query_params.get("level") or "overall").strip().lower()
+        if wanted_level not in {"overall", "cluster", "office"}:
+            wanted_level = "overall"
+        raw_ai = request.query_params.get("include_ai")
+        include_ai_flag = (
+            str(raw_ai).lower() not in {"0", "false", "no"}
+            if raw_ai is not None
+            else wanted_type in ("docx", "word")
+        )
+        cid_param = request.query_params.get("cluster")
+        oid_param = request.query_params.get("office")
+        wid_param = request.query_params.get("woreda")
+
+        if wanted_sections or wanted_type in ("docx", "word", "pdf", "html", "xlsx", "pptx", "ppt"):
+            analytics_data = build_analytics_payload(
+                request.user,
+                quarter,
+                level=wanted_level,
+                cluster_id=int(cid_param) if cid_param and str(cid_param).isdigit() else None,
+                office_id=int(oid_param) if oid_param and str(oid_param).isdigit() else None,
+                woreda_id=int(wid_param) if wid_param and str(wid_param).isdigit() else None,
+                start=start,
+                end=end,
+                lang=lang,
+                include_ai=include_ai_flag,
+            )
+        else:
+            analytics_data = None
+
+        if wanted_type in ("pptx", "ppt"):
+            status_colors = {
+                "on_track": thresholds["on_track_color"],
+                "at_risk": thresholds["at_risk_color"],
+                "lagging": thresholds["lagging_color"],
+            }
+            subcity_obj = getattr(getattr(request.user, "tenant", None), "name", "") or ""
+            body = build_executive_pptx_report(
+                analytics=analytics_data or {},
+                doc_title=doc_title,
+                doc_subtitle=doc_subtitle,
+                period_str=period_str,
+                gen_str=gen_str,
+                status_colors=status_colors,
+                lang=lang,
+                subcity_name=subcity_obj,
+            )
+            response = HttpResponse(
+                body,
+                content_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            )
+            response["Content-Disposition"] = f'attachment; filename="{filename}.pptx"'
+            return response
+
         if wanted_type in ("docx", "word"):
-            body = build_docx_report(
-                sheet_name=sheet_name,
-                title=doc_title,
-                subtitle=doc_subtitle,
-                period_label=period_str,
-                generated_at_label=gen_str,
+            status_colors = {
+                "on_track": thresholds["on_track_color"],
+                "at_risk": thresholds["at_risk_color"],
+                "lagging": thresholds["lagging_color"],
+            }
+            docx_sections = (
+                normalize_sections(wanted_sections)
+                if wanted_sections
+                else [sid for sid, _en, _am in REPORT_SECTIONS if sid != "detailed_tables"]
+            )
+            body = build_configurable_docx_report(
+                analytics=analytics_data,
+                eth_rows=eth_rows,
+                eth_headers=eth_headers,
                 months=month_headers,
                 week_label=week_label,
-                headers=eth_headers,
-                rows=eth_rows,
-                status_colors={
-                    "on_track": thresholds["on_track_color"],
-                    "at_risk": thresholds["at_risk_color"],
-                    "lagging": thresholds["lagging_color"],
-                },
+                status_colors=status_colors,
+                sections=docx_sections,
+                doc_title=doc_title,
+                doc_subtitle=doc_subtitle,
+                period_str=period_str,
+                gen_str=gen_str,
                 lang=lang,
-                include_analysis=True,
             )
             response = HttpResponse(
                 body,
@@ -397,16 +537,35 @@ class ExportView(APIView):
                 "at_risk": thresholds["at_risk_color"],
                 "lagging": thresholds["lagging_color"],
             }
-            total_target = sum(r.get("target") or 0.0 for r in eth_rows)
-            total_actual = sum(r.get("total") or 0.0 for r in eth_rows)
-            overall_pct = round(min(total_actual / total_target, 1.0) * 100, 1) if total_target > 0 else 0.0
-            
             sample_row = eth_rows[0] if eth_rows else {}
             has_custom_visible_weeks = "visible_weeks" in sample_row and sample_row["visible_weeks"] and len(sample_row["visible_weeks"]) != 12
             if has_custom_visible_weeks:
                 week_headers = [f"W{w['sequence']}" for w in sample_row["visible_weeks"]]
             else:
                 week_headers = [f"W{i}" for i in range(1, 13)]
+
+            if wanted_sections:
+                html_out = build_configurable_html_report(
+                    analytics=analytics_data,
+                    eth_rows=eth_rows,
+                    eth_headers=eth_headers,
+                    week_headers=week_headers,
+                    status_colors=status_colors,
+                    sections=normalize_sections(wanted_sections),
+                    doc_title=doc_title,
+                    doc_subtitle=doc_subtitle,
+                    period_str=period_str,
+                    gen_str=gen_str,
+                    lang=lang,
+                )
+                response = HttpResponse(html_out, content_type="text/html; charset=utf-8")
+                if wanted_type == "pdf":
+                    response["Content-Disposition"] = f'inline; filename="{filename}.html"'
+                return response
+
+            total_target = sum(r.get("target") or 0.0 for r in eth_rows)
+            total_actual = sum(r.get("total") or 0.0 for r in eth_rows)
+            overall_pct = round((total_actual / total_target) * 100, 1) if total_target > 0 else 0.0
 
             # Generate print-ready HTML
             html_parts = [
@@ -519,18 +678,26 @@ class ExportView(APIView):
             return response
 
         if wanted_type == "xlsx":
-            body = build_ethiopian_report(
-                sheet_name=sheet_name,
-                months=month_headers,
-                week_label=week_label,
-                headers=eth_headers,
-                rows=eth_rows,
-                status_colors={
-                    "on_track": thresholds["on_track_color"],
-                    "at_risk": thresholds["at_risk_color"],
-                    "lagging": thresholds["lagging_color"],
-                },
-            )
+            status_colors = {
+                "on_track": thresholds["on_track_color"],
+                "at_risk": thresholds["at_risk_color"],
+                "lagging": thresholds["lagging_color"],
+            }
+            if str(request.query_params.get("workbook") or "").lower() in {"1", "true", "multi"} and analytics_data:
+                body = build_multi_sheet_xlsx(
+                    analytics=analytics_data,
+                    eth_rows=eth_rows,
+                    status_colors=status_colors,
+                )
+            else:
+                body = build_ethiopian_report(
+                    sheet_name=sheet_name,
+                    months=month_headers,
+                    week_label=week_label,
+                    headers=eth_headers,
+                    rows=eth_rows,
+                    status_colors=status_colors,
+                )
             response = HttpResponse(
                 body,
                 content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

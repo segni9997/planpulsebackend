@@ -2017,4 +2017,155 @@ class PlanCreationAndSubCityAdminTests(SeededWorkspaceTest):
         self.assertEqual(amend_res.data["results"][0]["status"], "DRAFT")
 
 
+class OfficeWoredaAutoMappingAndSelectiveActionTests(SeededWorkspaceTest):
+    def test_new_office_auto_maps_existing_woredas_and_selective_action_activation(self):
+        self.client.force_authenticate(self.user("hana"))
+        rev = self.revenue()
+        # Batch-create 3 template Woredas under Revenue office
+        batch = self.client.post(
+            "/api/woredas/batch/",
+            {
+                "office_id": rev.id,
+                "items": [
+                    {"name": "Woreda 01", "code": "W01"},
+                    {"name": "Woreda 02", "code": "W02"},
+                    {"name": "Woreda 03", "code": "W03"},
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(batch.status_code, 201, batch.data)
+
+        # Creating a new Office in the same cluster should auto-map Woreda 01..03
+        off_res = self.client.post(
+            "/api/offices/",
+            {"name": "New Test Office", "cluster_id": rev.cluster_id},
+            format="json",
+        )
+        self.assertEqual(off_res.status_code, 201, off_res.data)
+        new_office_id = off_res.data["id"]
+
+        woredas_res = self.client.get(f"/api/woredas/?office={new_office_id}")
+        self.assertEqual(woredas_res.status_code, 200)
+        mapped = woredas_res.data["results"]
+        mapped_names = {w["name"] for w in mapped}
+        self.assertTrue({"Woreda 01", "Woreda 02", "Woreda 03"}.issubset(mapped_names))
+
+        # 1. Office-level action should have no woreda breakdown
+        office_act = self.client.post(
+            "/api/actions/create/",
+            {
+                "office_id": new_office_id,
+                "execution_level": "OFFICE",
+                "goal": "Office Goal",
+                "action": "Office Only Task",
+                "unit_code": "COUNT",
+                "target": 12,
+            },
+            format="json",
+        )
+        self.assertEqual(office_act.status_code, 201, office_act.data)
+
+        # 2. Woreda-level action activating only a subset (2 of the 3 Woredas)
+        subset_ids = [mapped[0]["id"], mapped[2]["id"]]
+        woreda_act = self.client.post(
+            "/api/actions/create/",
+            {
+                "office_id": new_office_id,
+                "execution_level": "WOREDA",
+                "woreda_ids": subset_ids,
+                "goal": "Woreda Goal",
+                "action": "Selective Woreda Task",
+                "unit_code": "COUNT",
+                "target": 20,
+            },
+            format="json",
+        )
+        self.assertEqual(woreda_act.status_code, 201, woreda_act.data)
+
+        rows_res = self.client.get(f"/api/actions/?office={new_office_id}")
+        self.assertEqual(rows_res.status_code, 200)
+        by_title = {r["action"]: r for r in rows_res.data["rows"]}
+        self.assertFalse(by_title["Office Only Task"]["has_woreda_breakdown"])
+        self.assertEqual(by_title["Office Only Task"]["activated_woreda_ids"], [])
+        self.assertTrue(by_title["Selective Woreda Task"]["has_woreda_breakdown"])
+        self.assertEqual(set(by_title["Selective Woreda Task"]["activated_woreda_ids"]), set(subset_ids))
+
+        # 3. Assign Woredas to already-added Office-level action via PATCH
+        office_act_id = by_title["Office Only Task"]["id"]
+        patch_res = self.client.patch(
+            f"/api/actions/{office_act_id}/",
+            {"execution_level": "WOREDA", "woreda_ids": [mapped[0]["id"], mapped[1]["id"]]},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200, patch_res.data)
+        rows_after = {r["action"]: r for r in self.client.get(f"/api/actions/?office={new_office_id}").data["rows"]}
+        self.assertTrue(rows_after["Office Only Task"]["has_woreda_breakdown"])
+        self.assertEqual(set(rows_after["Office Only Task"]["activated_woreda_ids"]), {mapped[0]["id"], mapped[1]["id"]})
+
+        # 4. Sync Woreda mapping on Office (keep only W01 and W02)
+        sync_res = self.client.post(
+            "/api/woredas/sync-mapping/",
+            {"office_id": new_office_id, "codes": ["W01", "W02"]},
+            format="json",
+        )
+        self.assertEqual(sync_res.status_code, 200, sync_res.data)
+        self.assertEqual(sync_res.data["count"], 2)
+
+        # 5. Creating a Woreda auto-propagates to all scoped Offices
+        cw_res = self.client.post(
+            "/api/woredas/",
+            {"name": "Woreda 15", "name_am": "ወረዳ 15", "code": "W15"},
+            format="json",
+        )
+        self.assertEqual(cw_res.status_code, 201, cw_res.data)
+        created_wid = cw_res.data["id"]
+        self.assertTrue(
+            any(w["code"] == "W15" for w in self.client.get(f"/api/woredas/?office={new_office_id}").data["results"])
+        )
+        self.assertTrue(
+            any(w["code"] == "W15" for w in self.client.get(f"/api/woredas/?office={rev.id}").data["results"])
+        )
+
+        # 6. Editing a Woreda auto-propagates across all Offices
+        uw_res = self.client.patch(
+            f"/api/woredas/{created_wid}/",
+            {"name": "Special Woreda 15", "name_am": "ልዩ ወረዳ 15", "code": "SW15"},
+            format="json",
+        )
+        self.assertEqual(uw_res.status_code, 200, uw_res.data)
+        self.assertTrue(
+            any(w["name"] == "Special Woreda 15" and w["code"] == "SW15" for w in self.client.get(f"/api/woredas/?office={new_office_id}").data["results"])
+        )
+
+        # 7. Quarter 3 starts empty of Goals/Actions by default, and migrates Goal/Objective/Action (partial) cleanly
+        fy = Quarter.objects.filter(fiscal_year__tenant=self.user("hana").tenant, is_active=True).first().fiscal_year
+        q2 = Quarter.objects.filter(fiscal_year=fy).order_by("sequence").last()
+        q3 = Quarter.objects.create(
+            fiscal_year=fy,
+            label="Quarter 3",
+            cycle_label="3ኛ ሩብ ዓመት",
+            sequence=3,
+            start_date=date(2026, 4, 1),
+            end_date=date(2026, 6, 30),
+            is_active=False,
+        )
+        q3_rows = self.client.get(f"/api/actions/?quarter={q3.id}&office={new_office_id}").data["rows"]
+        self.assertEqual(len(q3_rows), 0)
+
+        mig_res = self.client.post(
+            "/api/plan/migrate-quarter/",
+            {"target_quarter_id": q3.id, "source_quarter_id": q2.id, "action_ids": [office_act_id]},
+            format="json",
+        )
+        self.assertEqual(mig_res.status_code, 200, mig_res.data)
+        self.assertEqual(mig_res.data["migrated_goals"], 1)
+        self.assertEqual(mig_res.data["migrated_actions"], 1)
+        q3_after = self.client.get(f"/api/actions/?quarter={q3.id}&office={new_office_id}").data["rows"]
+        self.assertEqual(len(q3_after), 1)
+        self.assertEqual(q3_after[0]["target"], 0.0)
+        self.assertFalse(q3_after[0]["has_woreda_breakdown"])
+
+
+
 

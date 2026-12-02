@@ -53,3 +53,19 @@ class ReportingExportTests(APITestCase):
         response = self.client.get("/api/reports/export/?type=csv")
         self.assertEqual(response.status_code, 200)
         self.assertIn("text/csv", response["Content-Type"])
+
+    def test_export_pptx(self):
+        response = self.client.get("/api/reports/export/?type=pptx&lang=am")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response["Content-Type"],
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        )
+        self.assertTrue(response["Content-Disposition"].endswith('.pptx"'))
+        with ZipFile(BytesIO(response.content)) as z:
+            names = z.namelist()
+            self.assertIn("[Content_Types].xml", names)
+            self.assertIn("ppt/presentation.xml", names)
+            self.assertIn("ppt/slides/slide1.xml", names)
+            slide1_xml = z.read("ppt/slides/slide1.xml").decode("utf-8")
+            self.assertIn("የሩብ ዓመት ዕቅድ አፈፃፀም ሪፖርት", slide1_xml)

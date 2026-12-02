@@ -148,6 +148,7 @@ class PermissionRule(models.Model):
         ("AUDIT_LOG", "Audit log"),
         # Fiscal years, quarters and the rules a workspace uses to shape them.
         ("PLANNING_CALENDAR", "Planning calendar"),
+        ("WOREDA", "Woreda"),
     ]
     ACTIONS = [
         ("CREATE", "Create"),
